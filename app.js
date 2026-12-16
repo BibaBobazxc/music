@@ -42,7 +42,10 @@ function modal(title, content) {
   $('#modal-backdrop').classList.remove('hidden');
   $('#modal').querySelector('input,button')?.focus();
 }
-function closeModal() { $('#modal-backdrop').classList.add('hidden'); }
+function closeModal() {
+  $('#modal-backdrop').classList.add('hidden');
+  $('#youtube-preview iframe')?.remove();
+}
 function actions(label, id) {
   return '<div class="modal-actions"><button class="modal-secondary" data-close-modal>Отмена</button><button class="import-button" id="' + id + '">' + label + '</button></div>';
 }
@@ -240,7 +243,20 @@ function trackMenu(trackId) {
   };
 }
 function youtubeDialog(track) {
-  modal('Закладка YouTube', '<p>Открой ролик на YouTube или прикрепи свой аудио- или видеофайл для воспроизведения в библиотеке.</p><a class="nav-link" target="_blank" rel="noopener noreferrer" href="https://www.youtube.com/watch?v=' + encodeURIComponent(track.videoId) + '">↗ Открыть на YouTube</a><label>Файл<input id="youtube-file" type="file" accept="audio/*,video/*"></label>' + actions('Прикрепить файл', 'attach-youtube-file'));
+  const videoId = encodeURIComponent(track.videoId);
+  modal('Видео YouTube', '<button class="import-button" id="watch-youtube">▶ Смотреть здесь</button><div id="youtube-preview"></div><p>Если встроенный плеер просит войти или пройти проверку, открой ролик на YouTube.</p><a class="nav-link" target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=' + videoId + '">↗ Открыть на YouTube</a><label>Прикрепить свой файл (необязательно)<input id="youtube-file" type="file" accept="audio/*,video/*"></label>' + actions('Прикрепить файл', 'attach-youtube-file'));
+  $('#watch-youtube').onclick = event => {
+    const iframe = document.createElement('iframe');
+    iframe.title = track.title;
+    iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+    iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+    iframe.allowFullscreen = true;
+    iframe.src = 'https://www.youtube.com/embed/' + videoId + '?autoplay=1&playsinline=1';
+    player.pause();
+    $('#youtube-preview').replaceChildren(iframe);
+    event.currentTarget.hidden = true;
+    iframe.focus();
+  };
   $('#attach-youtube-file').onclick = async event => {
     const file = $('#youtube-file').files[0];
     if (!file || !isMediaFile(file)) { toast('Выбери аудио- или видеофайл.'); return; }
@@ -428,7 +444,7 @@ function bind() {
   document.addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('#search-input').focus(); }
     if (event.key === 'Escape') { closeModal(); $('#sidebar').classList.remove('open'); }
-    if (event.code === 'Space' && !['INPUT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement.tagName)) { event.preventDefault(); playPause(); }
+    if (event.code === 'Space' && $('#modal-backdrop').classList.contains('hidden') && !['INPUT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement.tagName)) { event.preventDefault(); playPause(); }
   });
 }
 async function init() {
