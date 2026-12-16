@@ -2,7 +2,12 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const audio = $('#audio-player');
 const state = { tracks: [], playlists: [], currentId: null, queue: [], view: 'home', playlistId: null, query: '', shuffle: false, repeat: false, showVideo: true, history: [], historyIndex: -1 };
-let youtubePlaying = false;
+let player = audio;
+let objectUrl;
+const shuffledTracks = new Set();
+const videoExtension = /\.(mp4|webm|mov|m4v|ogv)$/i;
+const isMediaFile = file => /^(audio|video)\//.test(file.type) || videoExtension.test(file.name) || /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(file.name);
+const isVideoFile = file => file.type.startsWith('video/') || videoExtension.test(file.name);
 const database = new Promise((resolve, reject) => {
   const request = indexedDB.open('doma-music-library', 1);
   request.onupgradeneeded = () => request.result.createObjectStore('tracks', { keyPath: 'id' });
@@ -45,13 +50,13 @@ function youtubeId(url) {
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
   let id;
   if (host === 'youtu.be') id = url.pathname.split('/')[1];
-  if (['youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host)) {
+  if (['youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com'].includes(host)) {
     id = url.searchParams.get('v') || (/^\/(shorts|embed|live)\//.test(url.pathname) ? url.pathname.split('/')[2] : null);
   }
   return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
 }
 function importDialog() {
-  modal('Добавить музыку', '<p>Загрузи аудио или видео с устройства либо добавь ссылку на YouTube или прямую ссылку на медиафайл.</p><button class="nav-link" id="pick-file">▣ &nbsp; Выбрать файлы</button><label>Ссылка<input id="link-url" type="url" placeholder="https://…"></label><label>Название (необязательно)<input id="link-title" placeholder="Название песни"></label><label>Исполнитель (необязательно)<input id="link-artist" placeholder="Исполнитель"></label>' + actions('Добавить ссылку', 'save-link'));
+  modal('Добавить музыку', '<p>Загрузи файл или вставь прямую ссылку на медиа. YouTube-ссылка сохранится как закладка, к которой можно прикрепить файл.</p><button class="nav-link" id="pick-file">▣ &nbsp; Выбрать файлы</button><label>Ссылка<input id="link-url" type="url" placeholder="https://…"></label><label class="check-label"><input id="link-video" type="checkbox"> Это прямая ссылка на видео</label><label>Название (необязательно)<input id="link-title" placeholder="Название песни"></label><label>Исполнитель (необязательно)<input id="link-artist" placeholder="Исполнитель"></label>' + actions('Добавить ссылку', 'save-link'));
   $('#pick-file').onclick = () => $('#file-input').click();
   $('#save-link').onclick = importLink;
 }
@@ -60,24 +65,17 @@ async function importLink() {
   try { url = new URL($('#link-url').value.trim()); if (!['https:', 'http:'].includes(url.protocol)) throw new Error(); }
   catch { toast('Введи корректную HTTP или HTTPS ссылку.'); return; }
   const videoId = youtubeId(url);
-  if (/(^|\.)youtube\.com$|(^|\.)youtu\.be$/.test(url.hostname) && !videoId) { toast('Вставь ссылку на конкретный ролик YouTube.'); return; }
+  if (/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(url.hostname) && !videoId) { toast('Вставь ссылку на конкретный ролик YouTube.'); return; }
   const customTitle = $('#link-title').value.trim();
   const customArtist = $('#link-artist').value.trim();
   let filename = url.pathname.split('/').pop() || url.hostname;
   try { filename = decodeURIComponent(filename); } catch { /* Keep the original URL segment. */ }
-  const track = { id: uid(), title: customTitle || (videoId ? 'YouTube · ' + videoId : filename), artist: customArtist || url.hostname, source: videoId ? 'youtube' : 'link', url: url.href, videoId, video: !!videoId || /\.(mp4|webm|mov)$/i.test(url.pathname), createdAt: Date.now(), favorite: false };
-  await saveTrack(track); state.tracks.unshift(track); closeModal(); render(); toast('Ссылка добавлена в библиотеку.');
-  if (videoId) {
-    try {
-      const response = await fetch('https://www.youtube.com/oembed?url=' + encodeURIComponent(url.href) + '&format=json');
-      if (!response.ok) return;
-      const metadata = await response.json();
-      if (!getTrack(track.id)) return;
-      if (!customTitle) track.title = metadata.title || track.title;
-      if (!customArtist) track.artist = metadata.author_name || track.artist;
-      await saveTrack(track); render();
-    } catch { /* YouTube metadata may be unavailable. */ }
-  }
+  const track = { id: uid(), title: customTitle || (videoId ? 'YouTube · ' + videoId : filename), artist: customArtist || url.hostname, source: videoId ? 'youtube' : 'link', url: url.href, videoId, video: !!videoId || videoExtension.test(url.pathname) || $('#link-video').checked, createdAt: Date.now(), favorite: false };
+  try { await saveTrack(track); }
+  catch { toast('Не удалось сохранить ссылку в браузере.'); return; }
+  state.tracks.unshift(track); render();
+  if (!videoId) { closeModal(); toast('Ссылка добавлена в библиотеку.'); return; }
+  youtubeDialog(track);
 }
 async function readMp3Tags(file) {
   if (!/\.mp3$/i.test(file.name)) return {};
@@ -109,12 +107,12 @@ async function readMp3Tags(file) {
   return tags;
 }
 async function addFiles(files) {
-  const supported = [...files].filter(file => /^(audio|video)\//.test(file.type) || /\.(mp3|wav|ogg|m4a|flac|aac|opus|mp4|webm|mov)$/i.test(file.name));
+  const supported = [...files].filter(isMediaFile);
   if (!supported.length) { toast('Выбери аудио- или видеофайл.'); return; }
   for (const file of supported) {
     const name = file.name.replace(/\.[^.]+$/, '');
     const parts = name.split(' - ');
-    const track = { id: uid(), title: parts.length > 1 ? parts.slice(1).join(' - ') : name, artist: parts.length > 1 ? parts[0] : 'Неизвестный исполнитель', source: 'file', blob: file, video: file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name), createdAt: Date.now(), favorite: false };
+    const track = { id: uid(), title: parts.length > 1 ? parts.slice(1).join(' - ') : name, artist: parts.length > 1 ? parts[0] : 'Неизвестный исполнитель', source: 'file', blob: file, video: isVideoFile(file), createdAt: Date.now(), favorite: false };
     const tags = await readMp3Tags(file).catch(() => ({}));
     track.title = tags.title || track.title; track.artist = tags.artist || track.artist;
     await saveTrack(track); state.tracks.unshift(track);
@@ -234,94 +232,127 @@ function trackMenu(trackId) {
     await storage('readwrite', store => store.delete(trackId));
     state.tracks = state.tracks.filter(track => track.id !== trackId);
     state.playlists.forEach(item => item.trackIds = item.trackIds.filter(id => id !== trackId)); persistPlaylists();
-    if (state.currentId === trackId) { audio.pause(); audio.removeAttribute('src'); state.currentId = null; $('#play-btn').textContent = '▶'; }
+    if (state.currentId === trackId) {
+      state.currentId = null;
+      clearPlayer();
+    }
     closeModal(); render(); toast('Песня удалена из библиотеки.');
+  };
+}
+function youtubeDialog(track) {
+  modal('Закладка YouTube', '<p>Открой ролик на YouTube или прикрепи свой аудио- или видеофайл для воспроизведения в библиотеке.</p><a class="nav-link" target="_blank" rel="noopener noreferrer" href="https://www.youtube.com/watch?v=' + encodeURIComponent(track.videoId) + '">↗ Открыть на YouTube</a><label>Файл<input id="youtube-file" type="file" accept="audio/*,video/*"></label>' + actions('Прикрепить файл', 'attach-youtube-file'));
+  $('#attach-youtube-file').onclick = async event => {
+    const file = $('#youtube-file').files[0];
+    if (!file || !isMediaFile(file)) { toast('Выбери аудио- или видеофайл.'); return; }
+    const button = event.currentTarget;
+    button.disabled = true;
+    const updated = { ...track, source: 'file', blob: file, video: isVideoFile(file) };
+    try { await saveTrack(updated); }
+    catch {
+      button.disabled = false;
+      toast('Не удалось сохранить файл. Проверь свободное место в браузере.');
+      return;
+    }
+    state.tracks = state.tracks.map(item => item.id === track.id ? updated : item);
+    if (button.isConnected) closeModal();
+    render();
+    toast('Файл прикреплён. Теперь трек можно воспроизвести в плеере.');
   };
 }
 function currentQueue() {
   return state.queue.length ? state.queue.map(getTrack).filter(Boolean) : trackMatches();
 }
-function stopVideo() {
-  $('#video-frame-wrap').replaceChildren();
-  $('#video-dock').classList.add('hidden');
-  $('#video-dock').classList.remove('audio-only-dock');
+function updateTimeline() {
+  const seek = $('#seek-bar');
+  seek.disabled = !Number.isFinite(player.duration) || player.duration <= 0;
+  seek.value = seek.disabled ? 0 : player.currentTime / player.duration * 100;
+  $('#current-time').textContent = formatTime(player.currentTime);
+  $('#duration').textContent = formatTime(player.duration);
 }
-function showVideo(track) {
-  stopVideo();
-  if (!track.video) return;
-  const dock = $('#video-dock'), frame = $('#video-frame-wrap');
-  $('#video-dock-title').textContent = track.title;
-  if (track.videoId) {
-    const iframe = document.createElement('iframe');
-    iframe.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(track.videoId) + '?autoplay=1&rel=0&playsinline=1&enablejsapi=1&origin=' + encodeURIComponent(location.origin);
-    iframe.title = track.title; iframe.allow = 'autoplay; encrypted-media; picture-in-picture'; iframe.allowFullscreen = true;
-    frame.append(iframe);
-    iframe.onload = () => {
-      iframe.contentWindow.postMessage(JSON.stringify({ event: 'listening', id: 'doma-player' }), 'https://www.youtube-nocookie.com');
-      iframe.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onStateChange'] }), 'https://www.youtube-nocookie.com');
-    };
-  } else if (track.source === 'file' && track.blob && track.blob.type.startsWith('video/')) {
-    const video = document.createElement('video'); video.src = audio.src; video.muted = true; video.playsInline = true;
-    frame.append(video);
-    video.onloadedmetadata = () => { video.currentTime = audio.currentTime; if (!audio.paused) video.play().catch(() => {}); };
-    video.ontimeupdate = () => { if (Math.abs(video.currentTime - audio.currentTime) > .6) video.currentTime = audio.currentTime; };
-  } else if (track.url && /\.(mp4|webm|mov)(\?|$)/i.test(track.url)) {
-    const video = document.createElement('video'); video.src = track.url; video.muted = true; video.playsInline = true;
-    frame.append(video); video.play().catch(() => {});
-  } else return;
-  dock.classList.remove('hidden');
-  dock.classList.toggle('audio-only-dock', !state.showVideo);
+function updateVideoVisibility() {
+  $('#video-dock').classList.toggle('hidden', player === audio || !state.showVideo);
+  $('#video-toggle').disabled = player === audio;
+}
+function clearPlayer() {
+  player.pause();
+  player.removeAttribute('src');
+  player.load();
+  $('#video-frame-wrap').replaceChildren();
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  objectUrl = undefined;
+  player = audio;
+  updateVideoVisibility();
+  updateTimeline();
+  $('#play-btn').textContent = '▶';
+}
+function bindPlayer(media) {
+  const whenActive = callback => () => { if (player === media && media.hasAttribute('src')) callback(); };
+  media.ontimeupdate = media.ondurationchange = whenActive(updateTimeline);
+  media.onplay = whenActive(() => $('#play-btn').textContent = '❚❚');
+  media.onpause = whenActive(() => $('#play-btn').textContent = '▶');
+  media.onended = whenActive(() => {
+    $('#play-btn').textContent = '▶';
+    if (state.repeat) { media.currentTime = 0; startPlayer(); }
+    else playNext();
+  });
+}
+function startPlayer() {
+  const media = player;
+  const source = media.src;
+  media.play().catch(error => {
+    if (error.name !== 'AbortError' && player === media && media.src === source) {
+      toast('Не удалось воспроизвести медиа. Проверь ссылку, формат файла или доступ к источнику.');
+    }
+  });
 }
 function play(trackId) {
   const track = getTrack(trackId); if (!track) return;
-  stopVideo();
-  state.currentId = track.id;
   if (track.source === 'youtube') {
-    youtubePlaying = true;
-    audio.pause(); audio.removeAttribute('src'); delete audio.dataset.trackId; showVideo(track);
-    $('#play-btn').textContent = '❚❚'; $('#now-title').textContent = track.title;
-    $('#now-artist').textContent = track.artist; renderTracks(); return;
+    youtubeDialog(track);
+    return;
   }
-  const source = track.source === 'file' && audio.dataset.trackId === track.id ? audio.src : track.source === 'file' ? URL.createObjectURL(track.blob) : track.url;
-  const sourceChanged = audio.dataset.trackId !== track.id;
-  if (sourceChanged) {
-    if (audio.src.startsWith('blob:')) URL.revokeObjectURL(audio.src);
-    audio.src = source;
-    audio.dataset.trackId = track.id;
-    audio.load();
+  if (state.currentId !== track.id) {
+    clearPlayer();
+    state.currentId = track.id;
+    if (track.video) {
+      player = document.createElement('video');
+      player.playsInline = true;
+      bindPlayer(player);
+      $('#video-frame-wrap').append(player);
+      $('#video-dock-title').textContent = track.title;
+    }
+    if (track.source === 'file') objectUrl = URL.createObjectURL(track.blob);
+    player.volume = Number($('#volume-slider').value);
+    player.src = objectUrl || track.url;
+    updateVideoVisibility();
   }
-  audio.play().then(() => { $('#play-btn').textContent = '❚❚'; showVideo(track); render(); })
-    .catch(() => toast('Источник не разрешает воспроизведение в браузере.'));
-  $('#now-title').textContent = track.title; $('#now-artist').textContent = track.artist;
-  renderTracks();
+  if (state.shuffle) shuffledTracks.add(track.id);
+  if (player.ended) player.currentTime = 0;
+  startPlayer();
+  render();
 }
 function playNext(direction = 1) {
-  let queue = currentQueue();
+  const queue = currentQueue().filter(track => track.source !== 'youtube');
   if (!queue.length) return;
-  if (state.shuffle && queue.length > 1) {
+  if (state.shuffle && direction > 0 && queue.length > 1) {
     const alternatives = queue.filter(track => track.id !== state.currentId);
-    play(alternatives[Math.floor(Math.random() * alternatives.length)].id);
+    let remaining = alternatives.filter(track => !shuffledTracks.has(track.id));
+    if (!remaining.length) {
+      shuffledTracks.clear();
+      remaining = alternatives;
+    }
+    play(remaining[Math.floor(Math.random() * remaining.length)].id);
     return;
   }
   const current = queue.findIndex(track => track.id === state.currentId);
   const nextIndex = current < 0 ? 0 : current + direction;
-  if (nextIndex >= queue.length) { if (!state.repeat) return; play(queue[0].id); return; }
-  if (nextIndex < 0) { if (!state.repeat) return; play(queue.at(-1).id); return; }
-  play(queue[nextIndex].id);
+  if (queue[nextIndex]) play(queue[nextIndex].id);
 }
 function playPause() {
   const track = getTrack(state.currentId);
-  if (!track) { if (state.tracks[0]) play(state.tracks[0].id); return; }
-  if (track.source === 'youtube') {
-    const iframe = $('#video-frame-wrap iframe');
-    const playing = youtubePlaying;
-    if (iframe) iframe.contentWindow.postMessage(JSON.stringify({ event: 'command', func: playing ? 'pauseVideo' : 'playVideo', args: [] }), 'https://www.youtube-nocookie.com');
-    youtubePlaying = !playing;
-    $('#play-btn').textContent = playing ? '▶' : '❚❚';
-    return;
-  }
-  if (audio.paused) audio.play().then(() => { $('#play-btn').textContent = '❚❚'; }).catch(() => toast('Не удалось запустить воспроизведение.'));
-  else audio.pause();
+  if (!track) { playNext(); return; }
+  if (player.paused || player.ended) play(track.id);
+  else player.pause();
 }
 function queueDialog() {
   const queue = currentQueue();
@@ -333,7 +364,8 @@ function applySettings(settings) {
   document.body.dataset.theme = settings.theme || 'dark';
   document.body.dataset.compact = String(!!settings.compact);
   state.showVideo = settings.showVideo !== false;
-  $('#volume-slider').value = settings.volume ?? .7; audio.volume = Number($('#volume-slider').value);
+  $('#volume-slider').value = settings.volume ?? .7; player.volume = Number($('#volume-slider').value);
+  updateVideoVisibility();
 }
 function readSettings() { try { return JSON.parse(localStorage.getItem('doma-settings') || '{}'); } catch { return {}; } }
 function saveSettings(settings) { localStorage.setItem('doma-settings', JSON.stringify(settings)); applySettings(settings); }
@@ -348,24 +380,10 @@ function settingsDialog() {
   $('#compact-setting').onchange = event => saveSettings({ ...readSettings(), compact: event.target.checked });
   $('#video-setting').onchange = event => {
     saveSettings({ ...readSettings(), showVideo: event.target.checked });
-    const track = getTrack(state.currentId);
-    if (track?.source === 'youtube' && $('#video-frame-wrap iframe')) {
-      $('#video-dock').classList.toggle('audio-only-dock', !state.showVideo);
-    } else if (track?.video) showVideo(track);
   };
 }
 function bind() {
-  window.addEventListener('message', event => {
-    if (event.origin !== 'https://www.youtube-nocookie.com' || event.source !== $('#video-frame-wrap iframe')?.contentWindow) return;
-    let message;
-    try { message = typeof event.data === 'string' ? JSON.parse(event.data) : event.data; } catch { return; }
-    const playerState = message?.event === 'onStateChange' ? message.info : message?.info?.playerState;
-    if (playerState === 0) { youtubePlaying = false; $('#play-btn').textContent = '▶'; playNext(1); }
-    if (playerState === 1 || playerState === 2) {
-      youtubePlaying = playerState === 1;
-      $('#play-btn').textContent = youtubePlaying ? '❚❚' : '▶';
-    }
-  });
+  bindPlayer(audio);
   $('#import-button').onclick = importDialog;
   ['hero-import', 'empty-import', 'quick-file'].forEach(id => { const button = $('#' + id); if (button) button.onclick = () => $('#file-input').click(); });
   ['hero-link', 'quick-link'].forEach(id => $('#' + id).onclick = importDialog);
@@ -385,27 +403,26 @@ function bind() {
   $('#queue-toggle').onclick = queueDialog;
   $('#search-input').oninput = event => { state.query = event.target.value.trim(); renderTracks(); };
   $('#play-btn').onclick = playPause; $('#next-btn').onclick = () => playNext(1); $('#previous-btn').onclick = () => playNext(-1);
-  $('#shuffle-btn').onclick = event => { state.shuffle = !state.shuffle; event.currentTarget.classList.toggle('selected', state.shuffle); };
-  $('#repeat-btn').onclick = event => { state.repeat = !state.repeat; event.currentTarget.classList.toggle('selected', state.repeat); };
+  for (const [mode, label] of [['shuffle', 'Случайный порядок'], ['repeat', 'Повтор текущего трека']]) {
+    const button = $('#' + mode + '-btn');
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-pressed', 'false');
+    button.onclick = () => {
+      state[mode] = !state[mode];
+      button.classList.toggle('selected', state[mode]);
+      button.setAttribute('aria-pressed', String(state[mode]));
+      if (mode === 'shuffle') {
+        shuffledTracks.clear();
+        if (state.currentId) shuffledTracks.add(state.currentId);
+      }
+    };
+  }
   $('#favorite-now').onclick = () => state.currentId && toggleFavorite(state.currentId);
-  $('#seek-bar').oninput = event => { if (Number.isFinite(audio.duration)) audio.currentTime = audio.duration * Number(event.target.value) / 100; };
-  $('#volume-slider').oninput = event => { audio.volume = Number(event.target.value); saveSettings({ ...readSettings(), volume: audio.volume }); };
-  audio.ontimeupdate = () => {
-    $('#current-time').textContent = formatTime(audio.currentTime);
-    $('#duration').textContent = formatTime(audio.duration);
-    if (Number.isFinite(audio.duration)) $('#seek-bar').value = String(audio.currentTime / audio.duration * 100);
-  };
-  audio.onended = () => playNext(1); audio.onplay = () => $('#play-btn').textContent = '❚❚'; audio.onpause = () => $('#play-btn').textContent = '▶';
+  $('#seek-bar').oninput = event => { if (!event.target.disabled) player.currentTime = player.duration * Number(event.target.value) / 100; };
+  $('#volume-slider').oninput = event => saveSettings({ ...readSettings(), volume: Number(event.target.value) });
   $('#close-video').onclick = () => $('#video-toggle').click();
-  $('#video-toggle').onclick = () => {
-    state.showVideo = !state.showVideo;
-    const track = getTrack(state.currentId);
-    if (track?.source === 'youtube' && $('#video-frame-wrap iframe')) {
-      $('#video-dock').classList.toggle('audio-only-dock', !state.showVideo);
-    } else if (state.showVideo && track?.video) showVideo(track);
-    else stopVideo();
-    saveSettings({ ...readSettings(), showVideo: state.showVideo });
-  };
+  $('#video-toggle').onclick = () => saveSettings({ ...readSettings(), showVideo: !state.showVideo });
   $('#mobile-menu').onclick = () => $('#sidebar').classList.toggle('open');
   $('#modal-backdrop').onclick = event => { if (event.target === event.currentTarget || event.target.closest('[data-close-modal]')) closeModal(); };
   document.addEventListener('keydown', event => {
@@ -415,7 +432,7 @@ function bind() {
   });
 }
 async function init() {
-  bind(); applySettings(readSettings()); audio.volume = Number($('#volume-slider').value);
+  bind(); applySettings(readSettings()); updateTimeline();
   navigate('home', null);
   try { state.tracks = await storage('readonly', store => store.getAll()); }
   catch { toast('Хранилище браузера недоступно. Открой приложение через локальный сервер.'); }
